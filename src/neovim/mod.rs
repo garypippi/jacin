@@ -24,6 +24,7 @@ use std::time::Duration;
 use rmpv::Value;
 
 use crate::config::Config;
+use crate::reedit::Reedit;
 use keys::{Buffer, Call, Cmd, Ctx, Item, KeyProcessor, Reply, Req};
 use process::NvimProcess;
 use redraw::Redraw;
@@ -84,7 +85,10 @@ impl Neovim {
         let mut nvim = Self {
             process: NvimProcess::spawn(config.clean)?,
             rpc: Rpc::new(),
-            keys: KeyProcessor::new(config.keybinds.commit.clone()),
+            keys: KeyProcessor::new(
+                config.keybinds.commit.clone(),
+                config.keybinds.reedit.clone(),
+            ),
             redraw: Redraw::default(),
             requests: HashMap::new(),
             init_left: 0,
@@ -238,6 +242,18 @@ impl Neovim {
         self.run(cmds)
     }
 
+    /// Put the text to re-edit in the buffer (after queued keys), unless
+    /// text was typed meanwhile
+    pub fn reedit(&mut self, reedit: Reedit, mode: Mode) -> Vec<FromNeovim> {
+        let cmds = self.keys.push(Item::Reedit(reedit), &Ctx { mode });
+        self.run(cmds)
+    }
+
+    /// The text being re-edited, if any
+    pub fn reedit_text(&self) -> Option<&Reedit> {
+        self.keys.reedit()
+    }
+
     /// End the input session: keys typed in it have no effect anymore.
     /// Returns the seqs of dropped keys that haven't started.
     pub fn end_session(&mut self) -> Vec<u64> {
@@ -358,6 +374,28 @@ impl Neovim {
                 Cmd::Request(req) => self.send_key_request(req),
                 Cmd::SetMode(mode) => events.push(FromNeovim::ModeChange(mode)),
                 Cmd::Emit(event) => events.push(event),
+                Cmd::SetText {
+                    lines,
+                    cursor: (row, col),
+                } => {
+                    self.unanswered += 2;
+                    self.request(
+                        "nvim_buf_set_lines",
+                        vec![
+                            self.buffer(Buffer::Main),
+                            0.into(),
+                            (-1).into(),
+                            false.into(),
+                            Value::Array(lines.into_iter().map(Value::from).collect()),
+                        ],
+                        Pending::Unanswered("nvim_buf_set_lines"),
+                    );
+                    self.request(
+                        "nvim_win_set_cursor",
+                        vec![0.into(), Value::Array(vec![(row + 1).into(), col.into()])],
+                        Pending::Unanswered("nvim_win_set_cursor"),
+                    );
+                }
             }
         }
         events

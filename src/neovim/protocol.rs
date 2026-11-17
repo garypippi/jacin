@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::mode::Mode;
+use crate::reedit::Reedit;
 
 /// Multi-key sequence in progress, reported with each processed key.
 ///
@@ -159,6 +160,11 @@ pub enum FromNeovim {
     Ready,
     /// Text should be committed
     Commit(String),
+    /// The reedit key was pressed with an empty buffer: take the line with
+    /// the text cursor from the application
+    RequestReedit,
+    /// The text being re-edited should be replaced by `text`
+    CommitReedit { text: String, reedit: Reedit },
     /// Completion candidates from Neovim's popup menu
     Candidates(CandidateInfo),
     /// Macro register being recorded ("" when not recording)

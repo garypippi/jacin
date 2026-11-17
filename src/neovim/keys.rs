@@ -12,6 +12,7 @@ use std::collections::VecDeque;
 
 use super::mode::Mode;
 use super::protocol::{FromNeovim, PendingState};
+use crate::reedit::Reedit;
 
 /// Keys input by a reset to leave the current mode, before giving up
 const RESET_TRIES: u8 = 4;
@@ -27,6 +28,9 @@ pub enum Item {
     /// mappings and on the main window having the cursor. With `stash`, the
     /// text thrown away goes to the stash register first.
     Reset { insert: bool, stash: bool },
+    /// Put the text to re-edit in the main buffer, with the cursor where
+    /// the text cursor is, if the buffer is still empty (not acknowledged)
+    Reedit(Reedit),
 }
 
 /// State owned by the model that key processing reads
@@ -47,6 +51,13 @@ pub enum Cmd {
     SetMode(Mode),
     /// Event for the model
     Emit(FromNeovim),
+    /// `nvim_buf_set_lines` putting `lines` in the main buffer, then
+    /// `nvim_win_set_cursor` to `cursor` (0-based line, byte column)
+    /// (replies only checked for errors)
+    SetText {
+        lines: Vec<String>,
+        cursor: (usize, usize),
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +111,8 @@ enum LineKey {
     Commit,
     Backspace,
     Enter,
+    /// The reedit key (`keybinds.reedit`)
+    Reedit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,8 +148,12 @@ enum Wait {
         stash: bool,
         tries: u8,
     },
-    /// Mode after a reset's calls
+    /// Mode after a reset's (or a reedit's) calls
     ResetDone,
+    /// Mode (blocked or not) before putting the text to re-edit
+    ReeditMode,
+    /// Main buffer lines, checked to be empty before putting the text
+    ReeditLines,
 }
 
 impl Wait {
@@ -166,16 +183,30 @@ pub struct KeyProcessor {
     /// from the mode.
     pending: PendingState,
     commit_key: String,
+    reedit_key: Option<String>,
+    /// The text being re-edited, from the time it is put in the buffer
+    /// until it is committed or the buffer is reset
+    reedit: Option<Reedit>,
+    /// The text of the `Item::Reedit` in progress
+    loading: Option<Reedit>,
 }
 
 impl KeyProcessor {
-    pub fn new(commit_key: String) -> Self {
+    pub fn new(commit_key: String, reedit_key: Option<String>) -> Self {
         Self {
             queue: VecDeque::new(),
             current: None,
             pending: PendingState::None,
             commit_key,
+            reedit_key,
+            reedit: None,
+            loading: None,
         }
+    }
+
+    /// The text being re-edited, if any
+    pub fn reedit(&self) -> Option<&Reedit> {
+        self.reedit.as_ref()
     }
 
     /// Queue an item and start it if nothing is in progress
@@ -216,11 +247,13 @@ impl KeyProcessor {
         if let Some(current) = &mut self.current {
             current.ended = true;
         }
+        // The text stays in the text field as it was
+        self.reedit = None;
         self.queue
             .drain(..)
             .filter_map(|item| match item {
                 Item::Key { seq, .. } => Some(seq),
-                Item::Reset { .. } => None,
+                Item::Reset { .. } | Item::Reedit(_) => None,
             })
             .collect()
     }
@@ -240,12 +273,18 @@ impl KeyProcessor {
                 Some(Item::Key { seq, key }) => self.start_key(seq, key, mode, out),
                 Some(Item::Reset { insert, stash }) => {
                     log::debug!("[KEYS] Reset (insert: {insert}, stash: {stash})");
+                    self.reedit = None;
                     let wait = Wait::ResetLeave {
                         insert,
                         stash,
                         tries: 0,
                     };
                     self.request(None, wait, Req::GetMode, out);
+                }
+                Some(Item::Reedit(reedit)) => {
+                    log::debug!("[KEYS] Reedit {reedit:?}");
+                    self.loading = Some(reedit);
+                    self.request(None, Wait::ReeditMode, Req::GetMode, out);
                 }
                 None => break,
             }
@@ -297,6 +336,8 @@ impl KeyProcessor {
     fn line_key(&self, key: &str) -> Option<LineKey> {
         if key == self.commit_key {
             Some(LineKey::Commit)
+        } else if self.reedit_key.as_deref() == Some(key) {
+            Some(LineKey::Reedit)
         } else if key == "<BS>" {
             Some(LineKey::Backspace)
         } else if crate::keysym::key_name(key) == Some("CR") {
@@ -359,7 +400,11 @@ impl KeyProcessor {
     fn resume(&mut self, current: Current, reply: Reply, mode: Mode, out: &mut Vec<Cmd>) {
         let Current { key, wait, ended } = current;
         let Some((seq, key)) = key else {
-            self.resume_reset(wait, reply, out);
+            if matches!(wait, Wait::ReeditMode | Wait::ReeditLines) {
+                self.resume_reedit(wait, reply, ended, out);
+            } else {
+                self.resume_reset(wait, reply, out);
+            }
             return;
         };
         if ended && wait.holds_key() {
@@ -415,7 +460,7 @@ impl KeyProcessor {
                     // The commit key commits the text, wherever the cursor
                     // is; BS and Enter edit where the cursor is
                     let buffer = match line_key {
-                        LineKey::Commit => Buffer::Main,
+                        LineKey::Commit | LineKey::Reedit => Buffer::Main,
                         LineKey::Backspace | LineKey::Enter => Buffer::Current,
                     };
                     let wait = Wait::Lines(line_key);
@@ -469,7 +514,12 @@ impl KeyProcessor {
                     }
                 }
             }
-            Wait::Lines(_) | Wait::Recording | Wait::ResetLeave { .. } | Wait::ResetDone => {
+            Wait::Lines(_)
+            | Wait::Recording
+            | Wait::ResetLeave { .. }
+            | Wait::ResetDone
+            | Wait::ReeditMode
+            | Wait::ReeditLines => {
                 log::warn!("[KEYS] #{seq}: unexpected mode reply while in {wait:?}");
             }
         }
@@ -477,17 +527,40 @@ impl KeyProcessor {
     }
 
     /// Commit, Backspace and Enter act on Neovim's buffer unless it is
-    /// empty, in which case the app gets the key
+    /// empty, in which case the app gets the key. The reedit key asks for
+    /// the text to re-edit when the buffer is empty.
+    ///
+    /// While re-editing, the app never gets the key: its text cursor must
+    /// stay where the text was taken. Committing an empty buffer cancels.
     fn edit_lines(&mut self, seq: u64, line_key: LineKey, lines: &[String], out: &mut Vec<Cmd>) {
         // The whole buffer, not the current line: an empty 2nd line must not
         // pass the key to the app
-        if lines.len() <= 1 && lines.iter().all(String::is_empty) {
+        let empty = lines.len() <= 1 && lines.iter().all(String::is_empty);
+        if line_key == LineKey::Reedit {
+            if empty {
+                out.push(Cmd::Emit(FromNeovim::RequestReedit));
+            } else {
+                log::debug!("[KEYS] #{seq}: reedit key with text in the buffer, ignored");
+            }
+            return;
+        }
+        if empty && self.reedit.is_none() {
             out.push(Cmd::Emit(FromNeovim::PassthroughKey { seq }));
             return;
         }
         match line_key {
             LineKey::Commit => {
-                out.push(Cmd::Emit(FromNeovim::Commit(lines.join("\n"))));
+                let text = lines.join("\n");
+                match self.reedit.take() {
+                    Some(reedit) => match reedit.replacement(&text) {
+                        Some(text) => out.push(Cmd::Emit(FromNeovim::CommitReedit {
+                            text: text.to_string(),
+                            reedit,
+                        })),
+                        None => log::debug!("[KEYS] #{seq}: re-edit unchanged or emptied"),
+                    },
+                    None => out.push(Cmd::Emit(FromNeovim::Commit(text))),
+                }
                 // Here rather than by the model, and ahead of the queue, so
                 // keys typed after the commit key (already queued) are not
                 // cleared
@@ -498,6 +571,47 @@ impl KeyProcessor {
             }
             LineKey::Backspace => out.push(Cmd::Input("<BS>".into())),
             LineKey::Enter => out.push(Cmd::Input("<CR>".into())),
+            LineKey::Reedit => {}
+        }
+    }
+
+    /// Continue an `Item::Reedit`: once Neovim is not blocked (the calls
+    /// are non-fast) and the buffer is still empty (keys typed after the
+    /// reedit key may have filled it), put the text
+    fn resume_reedit(&mut self, wait: Wait, reply: Reply, ended: bool, out: &mut Vec<Cmd>) {
+        let Some(reedit) = self.loading.take() else {
+            log::warn!("[KEYS] Reedit: no text in {wait:?}");
+            return;
+        };
+        if ended {
+            log::debug!("[KEYS] Reedit: session ended, dropped");
+            return;
+        }
+        match (wait, reply) {
+            (Wait::ReeditMode, Reply::Mode { mode, blocking }) => {
+                if blocking || mode == Mode::CmdLine {
+                    log::info!("[REEDIT] Neovim is busy (mode {mode:?}), not re-editing");
+                    self.sync_pending(mode, blocking);
+                    return;
+                }
+                self.loading = Some(reedit);
+                self.request(None, Wait::ReeditLines, Req::BufLines(Buffer::Main), out);
+            }
+            (Wait::ReeditLines, Reply::Lines(lines)) => {
+                if lines.len() <= 1 && lines.iter().all(String::is_empty) {
+                    out.push(Cmd::SetText {
+                        lines: reedit.lines(),
+                        cursor: reedit.cursor(),
+                    });
+                    self.reedit = Some(reedit);
+                    // Keys wait until the calls are done: nvim_input (fast)
+                    // would otherwise get ahead of the cursor move
+                    self.request(None, Wait::ResetDone, Req::GetMode, out);
+                } else {
+                    log::info!("[REEDIT] Text was typed meanwhile, not re-editing");
+                }
+            }
+            (wait, reply) => log::warn!("[KEYS] Reedit: unexpected reply {reply:?} in {wait:?}"),
         }
     }
 
@@ -593,6 +707,7 @@ mod tests {
     use super::*;
 
     const COMMIT: &str = "<C-CR>";
+    const REEDIT: &str = "<A-e>";
 
     struct Harness {
         kp: KeyProcessor,
@@ -603,7 +718,7 @@ mod tests {
     impl Harness {
         fn new(mode: Mode) -> Self {
             Self {
-                kp: KeyProcessor::new(COMMIT.into()),
+                kp: KeyProcessor::new(COMMIT.into(), Some(REEDIT.into())),
                 mode,
                 seq: 0,
             }
@@ -1340,5 +1455,167 @@ mod tests {
     fn unexpected_reply_is_ignored() {
         let mut h = Harness::new(Mode::Insert);
         assert!(h.reply(lines(&["x"])).is_empty());
+    }
+
+    fn text(text: &str, before: usize) -> Reedit {
+        Reedit {
+            text: text.into(),
+            before,
+            after: text.len() - before,
+        }
+    }
+
+    /// Put `reedit` in an empty buffer, as after the reedit key
+    fn start_reedit(h: &mut Harness, reedit: Reedit) {
+        let cmds = h.kp.push(Item::Reedit(reedit.clone()), &h.ctx());
+        assert_eq!(cmds, vec![get_mode()]);
+        assert_eq!(
+            h.mode(Mode::Insert, false),
+            vec![
+                Cmd::SetMode(Mode::Insert),
+                Cmd::Request(Req::BufLines(Buffer::Main))
+            ]
+        );
+        assert_eq!(
+            h.reply(lines(&[""])),
+            vec![
+                Cmd::SetText {
+                    lines: reedit.lines(),
+                    cursor: reedit.cursor()
+                },
+                get_mode()
+            ]
+        );
+        // Keys typed meanwhile wait for the calls
+        assert!(h.kp.is_busy());
+        assert_eq!(
+            h.mode(Mode::Insert, false),
+            vec![Cmd::SetMode(Mode::Insert)]
+        );
+        assert_eq!(h.kp.reedit(), Some(&reedit));
+        assert!(!h.kp.is_busy());
+    }
+
+    #[test]
+    fn reedit_key_asks_for_the_text_when_the_buffer_is_empty() {
+        let mut h = Harness::new(Mode::Insert);
+        assert_eq!(h.key(REEDIT), vec![get_mode()]);
+        assert_eq!(
+            h.mode(Mode::Insert, false),
+            vec![
+                Cmd::SetMode(Mode::Insert),
+                Cmd::Request(Req::BufLines(Buffer::Main))
+            ]
+        );
+        assert_eq!(
+            h.reply(lines(&[""])),
+            vec![
+                Cmd::Emit(FromNeovim::RequestReedit),
+                done(1, PendingState::None)
+            ]
+        );
+
+        // With text: neither asks nor reaches Neovim or the app
+        let mut h = Harness::new(Mode::Insert);
+        h.key(REEDIT);
+        h.mode(Mode::Insert, false);
+        assert_eq!(h.reply(lines(&["foo"])), vec![done(1, PendingState::None)]);
+    }
+
+    #[test]
+    fn reedit_text_is_not_put_over_text_typed_meanwhile() {
+        let mut h = Harness::new(Mode::Insert);
+        h.kp.push(Item::Reedit(text("abc", 1)), &h.ctx());
+        h.mode(Mode::Insert, false);
+        assert!(h.reply(lines(&["x"])).is_empty());
+        assert_eq!(h.kp.reedit(), None);
+
+        // Nor while Neovim is blocked
+        let mut h = Harness::new(Mode::Insert);
+        h.kp.push(Item::Reedit(text("abc", 1)), &h.ctx());
+        assert_eq!(h.mode(Mode::Normal, true), vec![Cmd::SetMode(Mode::Normal)]);
+        assert_eq!(h.kp.reedit(), None);
+        assert!(!h.kp.is_busy());
+    }
+
+    #[test]
+    fn commit_replaces_the_reedited_text() {
+        let mut h = Harness::new(Mode::Insert);
+        let reedit = text("abc", 1);
+        start_reedit(&mut h, reedit.clone());
+        h.key(COMMIT);
+        h.mode(Mode::Insert, false);
+        let cmds = h.reply(lines(&["abd"]));
+        assert_eq!(
+            cmds[..2],
+            [
+                Cmd::Emit(FromNeovim::CommitReedit {
+                    text: "abd".into(),
+                    reedit
+                }),
+                done(1, PendingState::None)
+            ]
+        );
+        assert_eq!(h.kp.reedit(), None);
+    }
+
+    #[test]
+    fn commit_of_an_unchanged_or_emptied_line_sends_nothing() {
+        for buffer in [&["abc"][..], &[""][..]] {
+            let mut h = Harness::new(Mode::Insert);
+            start_reedit(&mut h, text("abc", 1));
+            h.key(COMMIT);
+            h.mode(Mode::Insert, false);
+            // No commit and no passthrough; the reset follows
+            assert_eq!(
+                h.reply(lines(buffer)),
+                vec![done(1, PendingState::None), get_mode()]
+            );
+            assert_eq!(h.kp.reedit(), None);
+        }
+    }
+
+    #[test]
+    fn line_keys_do_not_pass_through_while_reediting() {
+        for (key, sent) in [("<BS>", "<BS>"), ("<CR>", "<CR>")] {
+            let mut h = Harness::new(Mode::Insert);
+            start_reedit(&mut h, text("abc", 1));
+            h.key(key);
+            h.mode(Mode::Insert, false);
+            assert_eq!(
+                h.reply(lines(&[""])),
+                vec![input(sent), done(1, PendingState::None)]
+            );
+        }
+    }
+
+    #[test]
+    fn reset_and_session_end_forget_the_reedited_text() {
+        let mut h = Harness::new(Mode::Insert);
+        start_reedit(&mut h, text("abc", 1));
+        h.kp.push(
+            Item::Reset {
+                insert: true,
+                stash: false,
+            },
+            &h.ctx(),
+        );
+        assert_eq!(h.kp.reedit(), None);
+
+        let mut h = Harness::new(Mode::Insert);
+        start_reedit(&mut h, text("abc", 1));
+        h.kp.end_session();
+        assert_eq!(h.kp.reedit(), None);
+
+        // While the line is being put: dropped
+        let mut h = Harness::new(Mode::Insert);
+        h.kp.push(Item::Reedit(text("abc", 1)), &h.ctx());
+        h.kp.end_session();
+        assert_eq!(
+            h.mode(Mode::Insert, false),
+            vec![Cmd::SetMode(Mode::Insert)]
+        );
+        assert_eq!(h.kp.reedit(), None);
+        assert!(!h.kp.is_busy());
     }
 }

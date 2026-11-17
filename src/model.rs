@@ -14,6 +14,15 @@ pub enum Effect {
     Render,
     /// Commit text to the application
     CommitString(String),
+    /// Take the text to re-edit from the application
+    RequestReedit,
+    /// Replace the re-edited text (`before`/`after` bytes around the text
+    /// cursor) with `text`
+    ReplaceText {
+        before: usize,
+        after: usize,
+        text: String,
+    },
     /// Forward a key to the application
     PassthroughKey(SentKey),
     /// Neovim exited: release grab, drop backend
@@ -57,6 +66,24 @@ impl Model {
             FromNeovim::Commit(text) => {
                 self.view.clear_candidates();
                 vec![Effect::CommitString(text), Effect::Render]
+            }
+            FromNeovim::RequestReedit => {
+                if enabled {
+                    vec![Effect::RequestReedit]
+                } else {
+                    vec![]
+                }
+            }
+            FromNeovim::CommitReedit { text, reedit } => {
+                self.view.clear_candidates();
+                vec![
+                    Effect::ReplaceText {
+                        before: reedit.before,
+                        after: reedit.after,
+                        text,
+                    },
+                    Effect::Render,
+                ]
             }
             FromNeovim::Candidates(info) => {
                 if !enabled {
@@ -285,6 +312,33 @@ mod replay_tests {
     #[test]
     fn replay_macro_recording() {
         run_fixture("tests/fixtures/macro_recording.json");
+    }
+
+    #[test]
+    fn reedit_asks_only_while_enabled_and_replaces_the_text() {
+        let mut model = Model::new();
+        assert!(model.reduce(FromNeovim::RequestReedit).is_empty());
+
+        let mut model = enabled_model();
+        assert_eq!(
+            model.reduce(FromNeovim::RequestReedit),
+            vec![Effect::RequestReedit]
+        );
+        let reedit = crate::reedit::Reedit::from_surrounding("abc", 1, 1).unwrap();
+        assert_eq!(
+            model.reduce(FromNeovim::CommitReedit {
+                text: "xyz".into(),
+                reedit
+            }),
+            vec![
+                Effect::ReplaceText {
+                    before: 1,
+                    after: 2,
+                    text: "xyz".into()
+                },
+                Effect::Render
+            ]
+        );
     }
 
     #[test]

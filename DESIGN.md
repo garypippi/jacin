@@ -118,7 +118,7 @@ getchar(); `blocking` tells that it is. After `q` sequences,
 `input()` from a plugin, …) keys are input as typed and the mode is queried
 after each one, so the key after `<CR>` is not taken for a command-line key.
 
-### Special Keys (BS, Enter, Commit)
+### Special Keys (BS, Enter, Commit, Reedit)
 
 `nvim_get_mode` first: if Neovim is blocked in getchar() the key answers
 it. Otherwise one `nvim_buf_get_lines`: if the whole buffer is empty the
@@ -126,7 +126,10 @@ key passes through to the app, otherwise BS/Enter go to Neovim and the
 commit key commits all lines joined with `\n`, then resets (see Reset)
 before any key typed after it. BS/Enter read the current buffer (a
 focused floating window's, such as a plugin's prompt); the commit key reads
-the attached main buffer.
+the attached main buffer. The reedit key (`keybinds.reedit`, off by default)
+reads the main buffer too: empty, it starts a re-edit (see Re-edit),
+otherwise it is ignored. While re-editing, an emptied buffer doesn't pass
+keys through: the commit key then cancels the re-edit.
 
 Non-fast requests (`nvim_buf_get_lines`, `reg_recording()`) don't answer
 while Neovim is blocked in getchar(), so they are only sent after
@@ -275,7 +278,7 @@ whenever the mode is the command line.
 Neovim buffer = N lines → app preedit = none → popup = window grid (up to MAX_GRID_ROWS rows, scrolled to the cursor)
 ```
 
-`<CR>` is a native newline. `<CR>`/`<BS>`/commit key pass through only when the whole buffer is empty. The commit key and IME off commit all lines joined with `\n` (IME off uses `BufferMirror`). Trailing empty lines are kept.
+`<CR>` is a native newline. `<CR>`/`<BS>`/commit key pass through only when the whole buffer is empty (and no re-edit is open). The commit key and IME off commit all lines joined with `\n` (IME off uses `BufferMirror`). Trailing empty lines are kept.
 
 ## 6. Design Decisions
 
@@ -316,3 +319,34 @@ compositor places each one near the text cursor on its own, so a second
 surface (e.g. for candidates) cannot be positioned relative to the first. The
 mode strip, window grid and panel share one popup laid out by
 `layout.rs`.
+
+### Re-edit: the line with the text cursor
+
+The reedit key takes text already in the field into Neovim's buffer
+(`reedit.rs`). The source is `surrounding_text`, kept as the latest one the
+focused field sent (dropped on activate/deactivate). It is not asked for
+when the key is pressed: Chrome answers no commit that changes nothing, but
+sends the text when the field is focused while jacin is on and after each
+commit; Firefox sends it on every change. While jacin has the keyboard,
+keys don't move the text cursor, so the kept text is current.
+
+Only the line with the text cursor is taken, from the newline before it to
+the one after it (or to the ends of the reported text). Applications report
+different amounts (Firefox about the paragraph, sometimes only the line;
+Chrome several lines), and the line is the same everywhere. Nothing is
+taken with a selection, with offsets that don't fit the text, from an empty
+line, or when the text is near Firefox's limit (about 4000 bytes) and a
+side has no newline, as that end may be cut short. The application sends
+no surrounding text (terminals): the key does nothing.
+
+Committing (the commit key or IME off) replaces the line:
+`delete_surrounding_text` (bytes before and after the cursor, as taken) and
+`commit_string` go in one commit, so the application deletes, then inserts.
+Unchanged text sends nothing; emptied text sends nothing either, and the
+line stays as it was (emptying cancels). Leaving the field drops the re-edit
+like any text: it goes to the stash register, if one is set, and the field
+is not touched.
+
+After the line is set (`nvim_buf_set_lines`, then `nvim_win_set_cursor`),
+the next key waits for `nvim_get_mode`: `nvim_input` is fast and would
+overtake the cursor placement.

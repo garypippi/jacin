@@ -87,12 +87,16 @@ impl Default for Behavior {
 #[serde(default)]
 pub struct Keybinds {
     pub commit: String,
+    /// Re-edit the line with the text cursor in the text field, when the
+    /// buffer is empty. Default: none (off).
+    pub reedit: Option<String>,
 }
 
 impl Default for Keybinds {
     fn default() -> Self {
         Self {
             commit: "<C-CR>".to_string(),
+            reedit: None,
         }
     }
 }
@@ -111,6 +115,21 @@ impl Keybinds {
                     self.commit
                 );
                 self.commit = default;
+            }
+        }
+        if let Some(reedit) = &self.reedit {
+            match crate::keysym::normalize_key(reedit) {
+                Some(key) if key == self.commit => {
+                    log::warn!("[CONFIG] keybinds.reedit {reedit:?} is the commit key: ignored");
+                    self.reedit = None;
+                }
+                Some(key) => self.reedit = Some(key),
+                None => {
+                    log::warn!(
+                        "[CONFIG] keybinds.reedit {reedit:?} is not a key jacin can send: ignored"
+                    );
+                    self.reedit = None;
+                }
             }
         }
     }
@@ -249,15 +268,32 @@ mod tests {
     fn keybinds_are_normalized() {
         let mut keybinds = Keybinds {
             commit: "<c-enter>".into(),
+            reedit: Some("<a-e>".into()),
         };
         keybinds.normalize();
         assert_eq!(keybinds.commit, "<C-CR>");
+        assert_eq!(keybinds.reedit.as_deref(), Some("<A-e>"));
 
         let mut keybinds = Keybinds {
             commit: "<C-Nope>".into(),
+            reedit: Some("<C-Nope>".into()),
         };
         keybinds.normalize();
         assert_eq!(keybinds.commit, "<C-CR>");
+        assert_eq!(keybinds.reedit, None);
+    }
+
+    #[test]
+    fn reedit_key_is_off_by_default_and_not_the_commit_key() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.keybinds.reedit, None);
+
+        let mut keybinds = Keybinds {
+            commit: "<C-CR>".into(),
+            reedit: Some("<c-enter>".into()),
+        };
+        keybinds.normalize();
+        assert_eq!(keybinds.reedit, None);
     }
 
     #[test]

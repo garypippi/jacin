@@ -43,7 +43,20 @@ pub struct WaylandState {
     /// Whether the focused text field takes a password: keys then go to
     /// the application without passing through jacin or Neovim
     pub sensitive: bool,
+    /// Surrounding text (text, cursor, anchor) received since the last Done
+    pub pending_surrounding: Option<Surrounding>,
+    /// The focused field's latest surrounding text, for the reedit key.
+    ///
+    /// Taken as it is rather than asked for: Chrome doesn't answer a commit
+    /// that changes nothing, but sends the text when it is focused while
+    /// jacin is on, and after each commit; Firefox sends it on every change.
+    /// While jacin has the keyboard, keys don't move the text cursor.
+    pub surrounding: Option<Surrounding>,
 }
+
+/// `surrounding_text`: text around the cursor, with byte offsets of the
+/// cursor and the selection anchor
+pub type Surrounding = (String, u32, u32);
 
 /// Longest commit_string text the protocol allows
 const MAX_COMMIT_BYTES: usize = 4000;
@@ -99,6 +112,8 @@ impl WaylandState {
             pending_deactivate: false,
             pending_content_type: None,
             sensitive: false,
+            pending_surrounding: None,
+            surrounding: None,
         }
     }
 
@@ -181,7 +196,23 @@ impl WaylandState {
     /// Each piece gets its own commit, since a second commit_string before
     /// the commit would replace the first.
     pub fn commit_string(&mut self, text: &str) {
+        self.commit_text(None, text);
+    }
+
+    /// Replace the re-edited text, `before`/`after` bytes around the text
+    /// cursor, with `text`. The deletion goes in the first commit, with the
+    /// text's first piece: the application deletes, then inserts.
+    pub fn replace_text(&mut self, before: usize, after: usize, text: &str) {
+        log::debug!("[REEDIT] Replacing {before}+{after} bytes with {text:?}");
+        self.commit_text(Some((before, after)), text);
+    }
+
+    fn commit_text(&mut self, mut delete: Option<(usize, usize)>, text: &str) {
         for chunk in utf8_chunks(text, MAX_COMMIT_BYTES) {
+            if let Some((before, after)) = delete.take() {
+                self.input_method
+                    .delete_surrounding_text(before as u32, after as u32);
+            }
             self.input_method.commit_string(chunk.to_string());
             self.input_method.commit(self.serial);
         }

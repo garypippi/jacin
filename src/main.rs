@@ -23,6 +23,7 @@ mod input;
 mod keysym;
 mod model;
 mod neovim;
+mod reedit;
 mod state;
 mod ui;
 

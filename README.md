@@ -81,6 +81,7 @@ If no text field is focused when the IME is enabled, it becomes active the next 
 - **Toggle off:** Any text remaining in the buffer is committed before the IME is disabled.
 - **New lines:** `<CR>` inserts a newline into the Neovim buffer. When committed, the buffer is inserted with its newline characters preserved. In terminals, a committed newline behaves like pressing Enter.
 - **Empty buffer:** When the buffer is empty, `<CR>`, `<BS>`, and the commit key are forwarded directly to the application. This lets you submit forms or delete text without disabling the IME.
+- **Re-editing text in the field:** With `keybinds.reedit` set and the buffer empty, the reedit key takes the line with the text cursor from the text field into Neovim. Committing (or turning the IME off) replaces that line with the edited text. Committing it unchanged or emptied leaves the line as it was. The application must report the text around the cursor: Firefox and Chrome do, terminals do not. A line with a selection is not taken.
 - **Leaving a text field:** Moving focus to another field, window, or workspace clears the buffer without committing it. If `stash_register = "j"` is configured, the discarded text is saved to register `j`. You can restore it with `<C-r>j` in insert mode or `"jp` in normal mode.
 - **Paste:** Use Neovim's `<C-r>+` in insert mode. This requires a Neovim clipboard provider such as `wl-clipboard`.
 - **Password fields:** If the focused field identifies itself as a password or PIN field, keystrokes are sent directly to the application and never reach Neovim. The IME becomes active again after focus leaves the field. Some password prompts do not expose this information. A `sudo` prompt inside a terminal, for example, cannot be detected reliably. Turn the IME off before entering sensitive text in such cases.
@@ -97,6 +98,7 @@ Example:
 ```toml
 [keybinds]
 commit = "<C-CR>"          # Commit the entire buffer to the application (Vim key notation, e.g. "<A-;>")
+reedit = "<A-e>"           # Take the line with the text cursor from the field into Neovim. Default: none
 
 [behavior]
 startinsert = true         # true: start in insert mode; false: start in normal mode
@@ -116,7 +118,7 @@ columns = 100              # Neovim columns in focus mode
 lines = 30                 # Neovim lines in focus mode
 ```
 
-All fields are optional. The values shown above for `[keybinds]`, `[behavior]`, and `[appearance]` are the defaults, except for `stash_register`, which is disabled by default.
+All fields are optional. The values shown above for `[keybinds]`, `[behavior]`, and `[appearance]` are the defaults, except for `reedit` and `stash_register`, which are disabled by default.
 
 The `[focus]` values are examples rather than defaults. Focus mode is available only when both `columns` and `lines` are configured, because an appropriate size depends on your monitor and font.
 

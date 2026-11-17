@@ -12,6 +12,7 @@ use super::protocol::PendingState;
 use super::{FromNeovim, Mode, Neovim, ReadStatus};
 use crate::config::Config;
 use crate::model::Model;
+use crate::reedit::Reedit;
 use crate::state::{Modifiers, SentKey};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -930,6 +931,41 @@ fn modified_keys_act_as_plain_keys_when_unmapped() {
 
     probe.keys(&["a", "<S-Tab>", "<kHome>", "b", "<S-Space>"]);
     probe.wait_buffer("b a\t");
+
+    probe.shutdown();
+}
+
+/// The reedit key asks for the line; it goes in the buffer with the cursor
+/// where the text cursor was, and committing replaces it.
+#[test]
+#[ignore]
+fn reedit_puts_the_line_and_commit_replaces_it() {
+    let mut config = clean_config_with_startinsert(true);
+    config.keybinds.reedit = Some("<A-e>".into());
+    let mut probe = Probe::spawn_config(&config, None);
+
+    let msgs = probe.key("<A-e>");
+    assert!(
+        msgs.iter().any(|m| matches!(m, FromNeovim::RequestReedit)),
+        "expected RequestReedit, got {msgs:?}"
+    );
+
+    // Only the line with the text cursor (after "あ") is taken
+    let reedit = Reedit::from_surrounding("one\nあいう", 7, 7).unwrap();
+    let events = probe.nvim.reedit(reedit.clone(), probe.model.view.mode);
+    probe.apply(events);
+    // Typed right away: goes where the text cursor was
+    probe.key("x");
+    probe.wait_buffer("あxいう");
+
+    let msgs = probe.key("<C-CR>");
+    assert!(
+        msgs.iter().any(|m| matches!(
+            m,
+            FromNeovim::CommitReedit { text, reedit: r } if text == "あxいう" && *r == reedit
+        )),
+        "expected CommitReedit, got {msgs:?}"
+    );
 
     probe.shutdown();
 }

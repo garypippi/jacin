@@ -212,6 +212,13 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for State {
             zwp_input_method_v2::Event::ContentType { hint, purpose } => {
                 state.wayland.pending_content_type = Some((hint, purpose));
             }
+            zwp_input_method_v2::Event::SurroundingText {
+                text,
+                cursor,
+                anchor,
+            } => {
+                state.wayland.pending_surrounding = Some((text, cursor, anchor));
+            }
             zwp_input_method_v2::Event::Done => {
                 // Serial must equal the number of Done events received
                 // (required by the commit request protocol)
@@ -220,6 +227,7 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for State {
                 let pending_deactivate = std::mem::take(&mut state.wayland.pending_deactivate);
                 let pending_activate = std::mem::take(&mut state.wayland.pending_activate);
                 let content_type = state.wayland.pending_content_type.take();
+                let surrounding = state.wayland.pending_surrounding.take();
 
                 // Process deactivate first (like fcitx5)
                 if pending_deactivate {
@@ -237,6 +245,21 @@ impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for State {
                 // Then process activate
                 if pending_activate {
                     state.wayland.active = true;
+                }
+
+                // The old field's text is not the new one's
+                if pending_activate || pending_deactivate {
+                    state.wayland.surrounding = None;
+                }
+                if state.wayland.active
+                    && let Some(surrounding) = surrounding
+                {
+                    let (text, cursor, anchor) = &surrounding;
+                    log::debug!(
+                        "[IM] Surrounding text: {} bytes, cursor={cursor}, anchor={anchor}",
+                        text.len()
+                    );
+                    state.wayland.surrounding = Some(surrounding);
                 }
 
                 // The content type that comes with a deactivation is the old

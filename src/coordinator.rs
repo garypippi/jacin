@@ -7,6 +7,7 @@ use calloop::{Interest, Mode as Trigger};
 use crate::State;
 use crate::model::Effect;
 use crate::neovim::{FromNeovim, Neovim, ReadStatus};
+use crate::reedit::Reedit;
 use crate::ui::{Header, MAX_GRID_ROWS, PopupContent, Theme, popupmenu_float};
 
 impl State {
@@ -55,8 +56,18 @@ impl State {
             log::debug!("[IME] Releasing keyboard");
             // Whole buffer from the line-event mirror (no RPC: Neovim may be
             // blocked in getchar)
-            if self.wayland.active && !self.model.view.buffer.is_empty() {
-                self.wayland.commit_string(&self.model.view.buffer.text());
+            if self.wayland.active {
+                let text = self.model.view.buffer.text();
+                match self.nvim.as_ref().and_then(Neovim::reedit_text) {
+                    // Unchanged or emptied: the text stays as it is
+                    Some(reedit) => {
+                        if let Some(text) = reedit.replacement(&text) {
+                            self.wayland.replace_text(reedit.before, reedit.after, text);
+                        }
+                    }
+                    None if !self.model.view.buffer.is_empty() => self.wayland.commit_string(&text),
+                    None => {}
+                }
             }
             self.reset_ime_state();
             // Clear Neovim buffer (must clear here, not rely on Deactivate —
@@ -88,12 +99,48 @@ impl State {
             match effect {
                 Effect::Render => self.update_popup(),
                 Effect::CommitString(text) => self.wayland.commit_string(&text),
+                Effect::RequestReedit => self.start_reedit(),
+                Effect::ReplaceText {
+                    before,
+                    after,
+                    text,
+                } => self.wayland.replace_text(before, after, &text),
                 Effect::PassthroughKey(key) => self.wayland.send_virtual_key(key),
                 Effect::NvimExited => {
                     self.release_ime_resources();
                     self.nvim = None;
                 }
             }
+        }
+    }
+
+    /// The reedit key: put the line with the text cursor, from the
+    /// field's latest surrounding text, in Neovim's buffer
+    fn start_reedit(&mut self) {
+        if !self.wayland.active {
+            return;
+        }
+        let Some((text, cursor, anchor)) = &self.wayland.surrounding else {
+            log::info!("[REEDIT] The application sent no surrounding text");
+            return;
+        };
+        let (cursor, anchor) = (*cursor, *anchor);
+        let Some(reedit) = Reedit::from_surrounding(text, cursor, anchor) else {
+            log::info!(
+                "[REEDIT] No text to re-edit ({} bytes, cursor={cursor}, anchor={anchor})",
+                text.len()
+            );
+            log::debug!("[REEDIT] Surrounding text: {text:?}");
+            return;
+        };
+        log::debug!("[REEDIT] Text: {reedit:?}");
+        let mode = self.model.view.mode;
+        let Some(nvim) = self.nvim.as_mut() else {
+            return;
+        };
+        let events = nvim.reedit(reedit, mode);
+        for event in events {
+            self.handle_nvim_message(event);
         }
     }
 
