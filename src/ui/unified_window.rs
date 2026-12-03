@@ -17,7 +17,7 @@ pub use super::layout::PopupContent;
 use super::layout::{
     BAR_GAP, FOCUS_PANEL_ROWS, Header, Layout, MAX_GRID_ROWS, MAX_POPUP_HEIGHT, MAX_POPUP_WIDTH,
     MODE_STRIP_WIDTH, MODE_STRIP_X, PADDING, REC_CIRCLE_RADIUS, REC_CIRCLE_TEXT_GAP,
-    SECTION_SEPARATOR_HEIGHT, TEXT_X, bar_page, calculate_layout, format_recording_label,
+    SECTION_SEPARATOR_SPACE, TEXT_X, bar_page, calculate_layout, format_recording_label,
     mode_color, rgba,
 };
 use super::text_render::{TextRenderer, copy_pixmap_to_shm, create_shm_pool, draw_border};
@@ -41,7 +41,7 @@ fn normal_ui_size(cell_width: f32, line_height: f32) -> (usize, usize) {
     let cols = ((MAX_POPUP_WIDTH as f32 - TEXT_X - PADDING) / cell_width).floor() as usize;
     // Minus padding and a panel row with its separator
     let grid_height =
-        MAX_POPUP_HEIGHT as f32 - PADDING * 2.0 - line_height - SECTION_SEPARATOR_HEIGHT;
+        MAX_POPUP_HEIGHT as f32 - PADDING * 2.0 - line_height - SECTION_SEPARATOR_SPACE;
     let rows = (grid_height / line_height).floor() as usize;
     (cols.max(20), rows.max(MAX_GRID_ROWS + 1))
 }
@@ -51,7 +51,7 @@ fn normal_ui_size(cell_width: f32, line_height: f32) -> (usize, usize) {
 fn focus_popup_size((cols, rows): (usize, usize), cell_width: f32, line_height: f32) -> (u32, u32) {
     let width = TEXT_X + cols as f32 * cell_width + PADDING;
     let height =
-        PADDING * 2.0 + (rows + FOCUS_PANEL_ROWS) as f32 * line_height + SECTION_SEPARATOR_HEIGHT;
+        PADDING * 2.0 + (rows + FOCUS_PANEL_ROWS) as f32 * line_height + SECTION_SEPARATOR_SPACE;
     // Aligned like the layout's width
     (
         ((width.ceil() as u32 + 3) & !3).max(MAX_POPUP_WIDTH),

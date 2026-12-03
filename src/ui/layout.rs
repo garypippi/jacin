@@ -18,6 +18,12 @@ pub(crate) fn rgba(c: Rgba) -> tiny_skia::Color {
 pub(crate) const PADDING: f32 = 8.0;
 pub(crate) const MAX_VISIBLE_CANDIDATES: usize = 9;
 pub(crate) const SECTION_SEPARATOR_HEIGHT: f32 = 1.0;
+/// Space on either side of the separator, so the panel (the candidate
+/// bar's background) doesn't touch the text
+pub(crate) const SECTION_SEPARATOR_GAP: f32 = 3.0;
+/// Height between the text and the panel: the separator with its gaps
+pub(crate) const SECTION_SEPARATOR_SPACE: f32 =
+    SECTION_SEPARATOR_GAP * 2.0 + SECTION_SEPARATOR_HEIGHT;
 /// Width of the candidate bar, in wide characters (fixed, so
 /// the popup width doesn't follow the candidates)
 pub(crate) const BAR_WIDE_CHARS: usize = 20;
@@ -266,7 +272,7 @@ pub(crate) fn calculate_layout(
         panel_height = rows.total as f32 * line_height;
     }
     let separator = if has_text && has_panel {
-        SECTION_SEPARATOR_HEIGHT
+        SECTION_SEPARATOR_SPACE
     } else {
         0.0
     };
@@ -276,13 +282,14 @@ pub(crate) fn calculate_layout(
 
     // Top to bottom: text, separator, panel (below the cursor), or
     // panel, separator, text (above it)
-    let (text_y, separator_y, panel_y) = if above {
-        let separator_y = PADDING + panel_height;
-        (separator_y + separator, separator_y, PADDING)
+    let (text_y, space_y, panel_y) = if above {
+        let space_y = PADDING + panel_height;
+        (space_y + separator, space_y, PADDING)
     } else {
-        let separator_y = PADDING + text_height;
-        (PADDING, separator_y, separator_y + separator)
+        let space_y = PADDING + text_height;
+        (PADDING, space_y, space_y + separator)
     };
+    let separator_y = space_y + SECTION_SEPARATOR_GAP;
 
     // Align width to 4 bytes for wl_shm
     let width = ((max_width.ceil() as u32) + 3) & !3;
