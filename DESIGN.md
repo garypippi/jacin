@@ -41,7 +41,7 @@
 │           request ids,   │  │    mode + window grid + floats + │
 │           startup        │  │    cursor; panel when needed:    │
 │  keys.rs  KeyProcessor   │  │    cmdline or showcmd, message,  │
-│           (no I/O)       │  │    candidates + scrollbar        │
+│           (no I/O)       │  │    candidate bar                 │
 │  redraw.rs  redraw →     │  │                                  │
 │           FromNeovim     │  │  TextRenderer (fontdue + cache)  │
 │  rpc.rs   msgpack-rpc    │  │  Layout (layout.rs)              │
@@ -252,7 +252,8 @@ whenever the mode is the command line.
 ### Popup-Only Display
 
 - The app gets no preedit content; text appears in the app only on commit. An empty preedit is still sent whenever the IME is enabled, because applications such as Firefox only report the cursor rectangle in response to a preedit update, and the compositor otherwise places the popup at the previously focused field
-- UnifiedPopup renders Neovim's window grid — the normal window that last had the cursor, with floats such as nvim-cmp menus overlaid; a float opened with focus keeps the window as the text and gets the cursor — with a thin strip in the mode's color along its left edge (insert blends into the border; the text never moves when the mode changes). Below it, a panel shown only when it has something: the recording indicator (`● @q`), a header row (command line, else `showcmd`), a message row, and the candidates (unnumbered: they are picked with Neovim's keys, not digits)
+- UnifiedPopup renders Neovim's window grid — the normal window that last had the cursor, with floats such as nvim-cmp menus overlaid; a float opened with focus keeps the window as the text and gets the cursor — with a thin strip in the mode's color along its left edge (insert blends into the border; the text never moves when the mode changes). Below it, a panel shown only when it has something: the recording indicator (`● @q`), a header row (command line, else `showcmd`), a message row, and the candidate bar (unnumbered: they are picked with Neovim's keys, not digits)
+- The candidate bar is one row of fixed width with the candidates side by side, page by page (the page with the selection, and its position such as `3/12` at the right when not all fit). It stays while the IME is on, even empty, so the popup keeps its size as candidates come and go (near the bottom of the screen the compositor would otherwise move it above and below the cursor). Focus mode draws the buffer's menu on the screen instead; the bar shows only the command line's
 - While the command line is shown, only its own completion (`popupmenu_show` grid −1) is listed: a buffer's menu can't be used from a prompt such as `confirm()`, whose question and prompt must stay visible
 - A candidate is highlighted only when Neovim reports one selected (none with `'completeopt'` noselect)
 - A message stays while the command line is shown (it may be a prompt's question) and for 2 seconds after, or 2 seconds otherwise

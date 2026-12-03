@@ -15,10 +15,10 @@ use wayland_protocols_misc::zwp_input_method_v2::client::{
 
 pub use super::layout::PopupContent;
 use super::layout::{
-    FOCUS_PANEL_ROWS, Header, Layout, MAX_GRID_ROWS, MAX_POPUP_HEIGHT, MAX_POPUP_WIDTH,
-    MAX_VISIBLE_CANDIDATES, MODE_STRIP_WIDTH, MODE_STRIP_X, PADDING, REC_CIRCLE_RADIUS,
-    REC_CIRCLE_TEXT_GAP, SCROLLBAR_WIDTH, SECTION_SEPARATOR_HEIGHT, TEXT_X, calculate_layout,
-    format_recording_label, mode_color, rgba, scrollbar_thumb_geometry,
+    BAR_GAP, FOCUS_PANEL_ROWS, Header, Layout, MAX_GRID_ROWS, MAX_POPUP_HEIGHT, MAX_POPUP_WIDTH,
+    MODE_STRIP_WIDTH, MODE_STRIP_X, PADDING, REC_CIRCLE_RADIUS, REC_CIRCLE_TEXT_GAP,
+    SECTION_SEPARATOR_HEIGHT, TEXT_X, bar_page, calculate_layout, format_recording_label,
+    mode_color, rgba,
 };
 use super::text_render::{TextRenderer, copy_pixmap_to_shm, create_shm_pool, draw_border};
 use super::theme::Theme;
@@ -91,7 +91,6 @@ pub struct UnifiedPopup {
     pub visible: bool,
     renderer: TextRenderer,
     mono_renderer: TextRenderer,
-    scroll_offset: usize,
     /// The compositor placed the popup above the cursor (last known; kept
     /// while hidden, the field usually stays where it is)
     above: bool,
@@ -135,7 +134,6 @@ impl UnifiedPopup {
             visible: false,
             renderer,
             mono_renderer,
-            scroll_offset: 0,
             above: false,
         })
     }
@@ -190,21 +188,6 @@ impl UnifiedPopup {
             ));
         }
 
-        // Adjust scroll offset to keep the selection visible
-        let visible_count = MAX_VISIBLE_CANDIDATES.min(content.candidates.len());
-        match content.selected {
-            _ if content.candidates.is_empty() => self.scroll_offset = 0,
-            Some(selected) if selected < self.scroll_offset => self.scroll_offset = selected,
-            Some(selected) if selected >= self.scroll_offset + visible_count => {
-                self.scroll_offset = selected + 1 - visible_count;
-            }
-            _ => {}
-        }
-        // The list may have shrunk
-        self.scroll_offset = self
-            .scroll_offset
-            .min(content.candidates.len() - visible_count);
-
         let max_size = match self.focus_max {
             Some(max) if content.focus => max,
             _ => (MAX_POPUP_WIDTH, MAX_POPUP_HEIGHT),
@@ -252,7 +235,6 @@ impl UnifiedPopup {
                 s.surface.destroy();
             }
             self.visible = false;
-            self.scroll_offset = 0;
         }
     }
 
@@ -572,8 +554,67 @@ impl UnifiedPopup {
                 .draw_text(pixmap, message, PADDING, y_text, msg);
         }
 
-        if layout.rows.visible_candidates > 0 {
-            self.render_candidates(pixmap, content, layout);
+        if let Some(row) = layout.rows.bar {
+            self.render_candidate_bar(pixmap, content, layout.row_y(row, line_height));
+        }
+    }
+
+    /// Candidates side by side in one row at `y`, the page with the
+    /// selection; with its position (`3/12`) at the right when not all fit
+    fn render_candidate_bar(&mut self, pixmap: &mut Pixmap, content: &PopupContent, y: f32) {
+        let line_height = self.renderer.line_height();
+        let theme = &content.theme;
+        let left = PADDING / 2.0;
+        let right = self.width as f32 - PADDING / 2.0;
+        fill_rect(pixmap, left, y, right, line_height, rgba(theme.pmenu.bg));
+        let candidates = &content.candidates;
+        if candidates.is_empty() {
+            return;
+        }
+
+        // Each item with half the padding on either side
+        let widths: Vec<f32> = candidates
+            .iter()
+            .map(|c| self.renderer.measure_text(c) + PADDING)
+            .collect();
+        let all = widths.iter().sum::<f32>() + BAR_GAP * (widths.len() - 1) as f32;
+        let full = right - left;
+        let position = (all > full).then(|| {
+            let selected = content.selected.map_or(0, |s| s + 1);
+            let label = format!("{selected}/{}", candidates.len());
+            let width = self.mono_renderer.measure_text(&label);
+            (label, width)
+        });
+        let available = match &position {
+            Some((_, width)) => full - width - PADDING,
+            None => full,
+        };
+
+        let mut x = left;
+        for i in bar_page(&widths, BAR_GAP, available, content.selected) {
+            let colors = if content.selected == Some(i) {
+                theme.pmenu_sel
+            } else {
+                theme.pmenu
+            };
+            fill_rect(pixmap, x, y, x + widths[i], line_height, rgba(colors.bg));
+            self.renderer.draw_text(
+                pixmap,
+                &candidates[i],
+                x + PADDING / 2.0,
+                y + line_height * 0.75,
+                rgba(colors.fg),
+            );
+            x += widths[i] + BAR_GAP;
+        }
+        if let Some((label, width)) = position {
+            self.mono_renderer.draw_text(
+                pixmap,
+                &label,
+                right - PADDING / 2.0 - width,
+                y + line_height * 0.75,
+                rgba(theme.msg),
+            );
         }
     }
 
@@ -601,79 +642,6 @@ impl UnifiedPopup {
         }
         let cursor_x = cursor_x.unwrap_or(char_x);
         fill_rect(pixmap, cursor_x, y, cursor_x + 2.0, line_height, color);
-    }
-
-    /// Candidates with the selection and a scrollbar (upwards from the text
-    /// when mirrored)
-    fn render_candidates(&mut self, pixmap: &mut Pixmap, content: &PopupContent, layout: &Layout) {
-        let line_height = self.renderer.line_height();
-        let visible_count = layout.rows.visible_candidates;
-        let first_y = layout.row_y(layout.rows.candidates, line_height);
-        let last_y = layout.row_y(layout.rows.candidates + visible_count - 1, line_height);
-        let candidates_y = first_y.min(last_y);
-        let scrollbar_x = self.width as f32 - SCROLLBAR_WIDTH - 2.0;
-        let theme = &content.theme;
-
-        for (visible_idx, candidate) in content
-            .candidates
-            .iter()
-            .skip(self.scroll_offset)
-            .take(visible_count)
-            .enumerate()
-        {
-            let actual_idx = self.scroll_offset + visible_idx;
-            let y_base = layout.row_y(layout.rows.candidates + visible_idx, line_height);
-            let y_text = y_base + line_height * 0.75;
-
-            let colors = if content.selected == Some(actual_idx) {
-                theme.pmenu_sel
-            } else {
-                theme.pmenu
-            };
-            let right = if layout.has_scrollbar {
-                scrollbar_x - 2.0
-            } else {
-                self.width as f32
-            };
-            let left = PADDING / 2.0;
-            fill_rect(pixmap, left, y_base, right, line_height, rgba(colors.bg));
-
-            self.renderer
-                .draw_text(pixmap, candidate, PADDING, y_text, rgba(colors.fg));
-        }
-
-        if layout.has_scrollbar {
-            let scrollbar_height = visible_count as f32 * line_height;
-            fill_rect(
-                pixmap,
-                scrollbar_x,
-                candidates_y,
-                scrollbar_x + SCROLLBAR_WIDTH,
-                scrollbar_height,
-                rgba(theme.scrollbar),
-            );
-            let thumb = scrollbar_thumb_geometry(
-                visible_count,
-                content.candidates.len(),
-                scrollbar_height,
-                self.scroll_offset,
-                candidates_y,
-            );
-            // The first candidate is at the bottom when mirrored
-            let thumb_y = if layout.above {
-                2.0 * candidates_y + scrollbar_height - thumb.y - thumb.height
-            } else {
-                thumb.y
-            };
-            fill_rect(
-                pixmap,
-                scrollbar_x,
-                thumb_y,
-                scrollbar_x + SCROLLBAR_WIDTH,
-                thumb.height,
-                rgba(theme.thumb),
-            );
-        }
     }
 
     fn find_available_buffer(&mut self) -> usize {

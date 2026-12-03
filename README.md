@@ -157,7 +157,7 @@ end
   - `Normal` for the main background and text
   - `FloatBorder` or `NonText` for borders
   - `MsgArea` for the command line and messages
-  - `Pmenu`, `PmenuSel`, `PmenuSbar`, and `PmenuThumb` for completion candidates
+  - `Pmenu` and `PmenuSel` for completion candidates, with `PmenuSbar` and `PmenuThumb` for the scrollbar of the menu in focus mode
   - `Cursor` for the block cursor
   - `ErrorMsg` for the macro-recording indicator
 

@@ -1,5 +1,7 @@
 //! Layout calculation and constants for the unified popup
 
+use std::ops::Range;
+
 use crate::neovim::Mode;
 use crate::state::{FloatView, StyledCell, WindowView};
 
@@ -15,8 +17,12 @@ pub(crate) fn rgba(c: Rgba) -> tiny_skia::Color {
 
 pub(crate) const PADDING: f32 = 8.0;
 pub(crate) const MAX_VISIBLE_CANDIDATES: usize = 9;
-pub(crate) const SCROLLBAR_WIDTH: f32 = 8.0;
 pub(crate) const SECTION_SEPARATOR_HEIGHT: f32 = 1.0;
+/// Width of the candidate bar, in wide characters (fixed, so
+/// the popup width doesn't follow the candidates)
+pub(crate) const BAR_WIDE_CHARS: usize = 20;
+/// Space between candidates in the bar
+pub(crate) const BAR_GAP: f32 = 2.0;
 /// Maximum window-grid rows shown in the popup
 pub(crate) const MAX_GRID_ROWS: usize = 8;
 /// Popup size limits (the SHM pool holds two buffers of the maximum size);
@@ -86,9 +92,8 @@ pub(crate) struct PanelRows {
     pub recording: Option<usize>,
     pub header: Option<usize>,
     pub message: Option<usize>,
-    /// Row of the first visible candidate
-    pub candidates: usize,
-    pub visible_candidates: usize,
+    /// Row of the candidate bar
+    pub bar: Option<usize>,
     /// Rows taken (0: no panel)
     pub total: usize,
 }
@@ -106,14 +111,18 @@ impl PanelRows {
         let recording = take(!content.recording.is_empty(), 1);
         let header = take(content.header.is_some(), 1);
         let message = take(content.message.is_some(), 1);
-        let visible_candidates = MAX_VISIBLE_CANDIDATES.min(content.candidates.len());
-        let candidates = take(true, visible_candidates).unwrap_or(0);
+        // Kept while the IME is on, even empty, so the popup keeps its size
+        // as candidates come and go (focus mode shows the candidates on the
+        // screen: only the command line's here)
+        let bar = take(
+            !content.candidates.is_empty() || (content.ime_enabled && !content.focus),
+            1,
+        );
         Self {
             recording,
             header,
             message,
-            candidates,
-            visible_candidates,
+            bar,
             total: next,
         }
     }
@@ -157,7 +166,6 @@ pub(crate) struct Layout {
     /// Top of the panel
     pub panel_y: f32,
     pub rows: PanelRows,
-    pub has_scrollbar: bool,
 }
 
 impl Layout {
@@ -172,33 +180,29 @@ impl Layout {
     }
 }
 
-/// Scrollbar thumb geometry for candidate list.
-pub(crate) struct ScrollbarThumb {
-    pub height: f32,
-    pub y: f32,
-}
-
-/// Calculate scrollbar thumb position and size.
-pub(crate) fn scrollbar_thumb_geometry(
-    visible_count: usize,
-    total_count: usize,
-    scrollbar_height: f32,
-    scroll_offset: usize,
-    candidates_y: f32,
-) -> ScrollbarThumb {
-    debug_assert!(total_count > 0 && visible_count <= total_count);
-    let thumb_height = ((visible_count as f32 / total_count as f32) * scrollbar_height).max(20.0);
-    let scroll_range = total_count - visible_count;
-    let y = if scroll_range > 0 {
-        candidates_y
-            + (scroll_offset as f32 / scroll_range as f32) * (scrollbar_height - thumb_height)
-    } else {
-        candidates_y
-    };
-    ScrollbarThumb {
-        height: thumb_height,
-        y,
+/// The candidates of the bar page with `selected` (the first page when
+/// none is selected). Pages are filled left to right with items of
+/// `widths`, `gap` apart, within `available`; each holds at least one item.
+pub(crate) fn bar_page(
+    widths: &[f32],
+    gap: f32,
+    available: f32,
+    selected: Option<usize>,
+) -> Range<usize> {
+    let mut start = 0;
+    while start < widths.len() {
+        let mut end = start + 1;
+        let mut used = widths[start];
+        while end < widths.len() && used + gap + widths[end] <= available {
+            used += gap + widths[end];
+            end += 1;
+        }
+        if selected.is_none_or(|s| s < end) {
+            return start..end;
+        }
+        start = end;
     }
+    0..0
 }
 
 /// Calculate layout dimensions and section positions (mirrored if `above`).
@@ -238,7 +242,6 @@ pub(crate) fn calculate_layout(
     }
 
     // Panel: recording, header, message, candidates
-    let has_scrollbar = content.candidates.len() > MAX_VISIBLE_CANDIDATES;
     let mut panel_height = 0.0;
     if has_panel {
         let mut panel_width: f32 = 0.0;
@@ -256,14 +259,8 @@ pub(crate) fn calculate_layout(
         if let Some(ref message) = content.message {
             panel_width = panel_width.max(renderer.measure_text(message));
         }
-        let scrollbar_space = if has_scrollbar {
-            SCROLLBAR_WIDTH + 4.0
-        } else {
-            0.0
-        };
-        for candidate in content.candidates.iter().take(MAX_VISIBLE_CANDIDATES) {
-            let width = renderer.measure_text(candidate) + scrollbar_space;
-            panel_width = panel_width.max(width);
+        if rows.bar.is_some() {
+            panel_width = panel_width.max(renderer.measure_text("あ") * BAR_WIDE_CHARS as f32);
         }
         max_width = max_width.max(PADDING * 2.0 + panel_width);
         panel_height = rows.total as f32 * line_height;
@@ -301,7 +298,6 @@ pub(crate) fn calculate_layout(
         separator_y: (separator > 0.0).then_some(separator_y),
         panel_y,
         rows,
-        has_scrollbar,
     }
 }
 
@@ -482,39 +478,6 @@ mod tests {
         assert!((0..MAX_VISIBLE_CANDIDATES).any(|r| last(r) == Some(rgb(theme.scrollbar))));
     }
 
-    // --- scrollbar_thumb_geometry ---
-
-    #[test]
-    fn thumb_no_scroll_range() {
-        // All items visible (visible == total)
-        let thumb = scrollbar_thumb_geometry(10, 10, 200.0, 0, 50.0);
-        assert_eq!(thumb.y, 50.0);
-        // thumb_height = (10/10)*200 = 200, but min 20
-        assert_eq!(thumb.height, 200.0);
-    }
-
-    #[test]
-    fn thumb_at_top() {
-        let thumb = scrollbar_thumb_geometry(5, 20, 100.0, 0, 50.0);
-        assert_eq!(thumb.y, 50.0); // scroll_offset=0, at top
-        assert!(thumb.height >= 20.0);
-    }
-
-    #[test]
-    fn thumb_at_bottom() {
-        let thumb = scrollbar_thumb_geometry(5, 20, 100.0, 15, 50.0);
-        // scroll_offset=15 = scroll_range=15, so ratio=1.0
-        let expected_y = 50.0 + (100.0 - thumb.height);
-        assert!((thumb.y - expected_y).abs() < 0.01);
-    }
-
-    #[test]
-    fn thumb_minimum_height() {
-        // With many items, thumb proportion would be tiny — clamped to 20
-        let thumb = scrollbar_thumb_geometry(1, 100, 100.0, 0, 0.0);
-        assert_eq!(thumb.height, 20.0);
-    }
-
     // --- PanelRows ---
 
     fn content(header: bool, message: bool, candidates: usize) -> PopupContent {
@@ -529,15 +492,14 @@ mod tests {
     #[test]
     fn no_panel_when_empty() {
         let rows = PanelRows::new(&content(false, false, 0));
-        assert_eq!((rows.header, rows.message, rows.total), (None, None, 0));
-        assert_eq!(rows.visible_candidates, 0);
+        assert_eq!((rows.header, rows.message, rows.bar), (None, None, None));
+        assert_eq!(rows.total, 0);
     }
 
     #[test]
     fn candidates_alone_start_the_panel() {
-        let rows = PanelRows::new(&content(false, false, 3));
-        assert_eq!((rows.candidates, rows.visible_candidates), (0, 3));
-        assert_eq!(rows.total, 3);
+        let rows = PanelRows::new(&content(false, false, 20));
+        assert_eq!((rows.bar, rows.total), (Some(0), 1));
     }
 
     #[test]
@@ -545,11 +507,10 @@ mod tests {
         let rows = PanelRows::new(&content(true, true, 2));
         assert_eq!(rows.header, Some(0));
         assert_eq!(rows.message, Some(1));
-        assert_eq!(rows.candidates, 2);
-        assert_eq!(rows.total, 4);
+        assert_eq!((rows.bar, rows.total), (Some(2), 3));
 
         let rows = PanelRows::new(&content(false, true, 2));
-        assert_eq!((rows.message, rows.candidates, rows.total), (Some(0), 1, 3));
+        assert_eq!((rows.message, rows.bar, rows.total), (Some(0), Some(1), 2));
     }
 
     #[test]
@@ -559,15 +520,37 @@ mod tests {
             ..content(true, false, 2)
         });
         assert_eq!((rows.recording, rows.header), (Some(0), Some(1)));
-        assert_eq!((rows.candidates, rows.total), (2, 4));
+        assert_eq!((rows.bar, rows.total), (Some(2), 3));
         assert_eq!(PanelRows::new(&content(true, false, 0)).recording, None);
     }
 
     #[test]
-    fn visible_candidates_are_capped() {
-        let rows = PanelRows::new(&content(true, false, 20));
-        assert_eq!(rows.visible_candidates, MAX_VISIBLE_CANDIDATES);
-        assert_eq!(rows.total, 1 + MAX_VISIBLE_CANDIDATES);
+    fn candidate_bar_is_kept_while_enabled() {
+        let with = |candidates, ime_enabled, focus| PopupContent {
+            ime_enabled,
+            focus,
+            ..content(true, false, candidates)
+        };
+        // Empty, but kept
+        let rows = PanelRows::new(&with(0, true, false));
+        assert_eq!((rows.bar, rows.total), (Some(1), 2));
+        // Not in focus mode unless it has candidates (the command line's)
+        assert_eq!(PanelRows::new(&with(0, true, true)).bar, None);
+        assert_eq!(PanelRows::new(&with(2, true, true)).bar, Some(1));
+        assert_eq!(PanelRows::new(&with(0, false, false)).bar, None);
+    }
+
+    #[test]
+    fn bar_pages_hold_the_selection() {
+        let widths = [30.0, 30.0, 30.0, 30.0, 30.0];
+        // 3 items fit in 100 with a gap of 2 (94), 4 don't (126)
+        assert_eq!(bar_page(&widths, 2.0, 100.0, None), 0..3);
+        assert_eq!(bar_page(&widths, 2.0, 100.0, Some(2)), 0..3);
+        assert_eq!(bar_page(&widths, 2.0, 100.0, Some(3)), 3..5);
+        assert_eq!(bar_page(&widths, 2.0, 100.0, Some(4)), 3..5);
+        // An item wider than the bar gets a page of its own
+        assert_eq!(bar_page(&[150.0, 10.0], 2.0, 100.0, Some(1)), 1..2);
+        assert_eq!(bar_page(&[], 2.0, 100.0, None), 0..0);
     }
 
     // --- Layout::row_y ---
@@ -583,15 +566,14 @@ mod tests {
             separator_y: None,
             panel_y: 10.0,
             rows,
-            has_scrollbar: false,
         }
     }
 
     #[test]
     fn rows_go_down_from_the_text() {
-        let rows = PanelRows::new(&content(true, false, 2));
+        let rows = PanelRows::new(&content(true, true, 2));
         let layout = layout(false, rows);
-        // Header, then candidates 1 and 2
+        // Header, message, candidates
         assert_eq!(layout.row_y(0, 20.0), 10.0);
         assert_eq!(layout.row_y(1, 20.0), 30.0);
         assert_eq!(layout.row_y(2, 20.0), 50.0);
@@ -599,7 +581,7 @@ mod tests {
 
     #[test]
     fn rows_go_up_from_the_text_when_mirrored() {
-        let rows = PanelRows::new(&content(true, false, 2));
+        let rows = PanelRows::new(&content(true, true, 2));
         let layout = layout(true, rows);
         // The header is the bottom row, next to the text
         assert_eq!(layout.row_y(0, 20.0), 50.0);
