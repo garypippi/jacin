@@ -61,6 +61,16 @@ pub type Surrounding = (String, u32, u32);
 /// Longest commit_string text the protocol allows
 const MAX_COMMIT_BYTES: usize = 4000;
 
+/// `text` without NUL characters. Wayland strings cannot hold them (the
+/// request panics), and the buffer can: `r<C-j>` in Neovim writes NULs.
+fn without_nul(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains('\0') {
+        text.replace('\0', "").into()
+    } else {
+        text.into()
+    }
+}
+
 /// Split `text` into pieces of at most `max` bytes on char boundaries
 fn utf8_chunks(text: &str, max: usize) -> Vec<&str> {
     let mut chunks = Vec::new();
@@ -208,7 +218,8 @@ impl WaylandState {
     }
 
     fn commit_text(&mut self, mut delete: Option<(usize, usize)>, text: &str) {
-        for chunk in utf8_chunks(text, MAX_COMMIT_BYTES) {
+        let text = without_nul(text);
+        for chunk in utf8_chunks(&text, MAX_COMMIT_BYTES) {
             if let Some((before, after)) = delete.take() {
                 self.input_method
                     .delete_surrounding_text(before as u32, after as u32);
@@ -284,6 +295,12 @@ fn create_keymap_memfd(keymap_str: &str) -> Option<OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nul_is_dropped() {
+        assert_eq!(without_nul("今日は\0\0を"), "今日はを");
+        assert_eq!(without_nul("あいう"), "あいう");
+    }
 
     #[test]
     fn short_text_is_one_chunk() {
